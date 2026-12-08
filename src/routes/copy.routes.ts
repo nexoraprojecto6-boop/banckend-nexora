@@ -17,13 +17,17 @@ import {
   CopyService, PatRequiredError, AccountChoiceRequiredError,
 } from '@services/copy.service.js'
 import { CopyEngine } from '@services/copy-engine.service.js'
-import { buildCopyPanel } from '@services/copy-panel.service.js'
+import { buildCopyPanel, clearPanelCache } from '@services/copy-panel.service.js'
 
 const router: Router = Router()
 
 const PatSchema = z.object({
   token: z.string().trim().min(8, 'PAT inválido').max(512, 'PAT inválido'),
   accountId: z.string().trim().min(1).max(64).optional(),
+})
+
+const AccountSchema = z.object({
+  accountId: z.string().trim().min(1).max(64),
 })
 
 const FollowSchema = z.object({
@@ -99,6 +103,25 @@ router.post('/pat', async (req: Request, res: Response, next: NextFunction) => {
     const { token, accountId } = PatSchema.parse(req.body)
     const pat = await CopyService.savePat(req.localUser!.sub, token, accountId)
     void CopyEngine.sync()                     // se for mestre, religa com o PAT novo
+    res.json({ success: true, pat })
+  } catch (err) {
+    handleCopyError(err, res, next)
+  }
+})
+
+// ── POST /api/copy/account ────────────────────────────────────
+// Trader mestre troca a conta de operação com o PAT já guardado.
+// Os seguidores mantêm-se e passam a copiar a conta nova.
+router.post('/account', requirePat, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = req.localUser!.sub
+    const { accountId } = AccountSchema.parse(req.body)
+    if (!(await CopyService.findMasterByUser(userId))) {
+      return res.status(403).json({ success: false, error: { message: 'Só o trader mestre pode trocar a conta de operação.' } })
+    }
+    const pat = await CopyService.switchAccount(userId, accountId)
+    clearPanelCache(userId)
+    void CopyEngine.sync()                     // pára a escuta da conta antiga e liga a nova
     res.json({ success: true, pat })
   } catch (err) {
     handleCopyError(err, res, next)

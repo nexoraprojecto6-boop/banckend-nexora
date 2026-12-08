@@ -11,7 +11,7 @@
 //   pat_invalid    → PAT revogado/expirado: pedir um novo
 //   choose_master  → lista de traders mestre para escolher
 //   following      → a seguir um mestre: estado, resultados, histórico
-//   master         → o próprio utilizador é trader mestre
+//   master         → o próprio utilizador é trader mestre (um ou mais perfis)
 //
 // Saldo e resultados vêm da Deriv com o PAT do utilizador:
 //   saldo      → GET /trading/v1/options/accounts (REST)
@@ -369,31 +369,32 @@ export async function buildCopyPanel(userId: string): Promise<CopyPanel> {
     panel.messages.push({ level: 'warning', text: 'Resultados das operações temporariamente indisponíveis. A atualizar…' })
   }
 
-  // ── 3) É trader mestre? ──
-  const ownMaster = await CopyService.findMasterByUser(userId)
-  if (ownMaster) {
-    const stats = await CopyService.getMasterStats(ownMaster.id)
+  // ── 3) É trader mestre? (pode ter vários perfis na mesma conta) ──
+  const ownMasters = await CopyService.findMastersByUser(userId)
+  if (ownMasters.length) {
+    const all = await Promise.all(ownMasters.map((m) => CopyService.getMasterStats(m.id)))
+    const active = ownMasters.some((m) => m.active)
+    const followers = all.reduce((s, x) => s + x.followers, 0)
     panel.step = 'master'
     panel.masterView = {
-      masterId: ownMaster.id,
-      displayName: ownMaster.displayName,
-      position: ownMaster.position,
-      active: ownMaster.active,
-      status: ownMaster.status,
-      followers: stats.followers,
-      copiedTrades: stats.copiedTrades,
-      lastTradeAt: stats.lastTradeAt,
+      masterId: ownMasters[0].id,
+      displayName: ownMasters.map((m) => m.displayName).join(' · '),
+      position: Math.min(...ownMasters.map((m) => m.position)),
+      active,
+      status: ownMasters.every((m) => m.status === 'ok') ? 'ok' : 'pat_invalid',
+      followers,
+      copiedTrades: all.reduce((s, x) => s + x.copiedTrades, 0),
+      lastTradeAt: all.reduce<number | null>((a, x) => (x.lastTradeAt && (!a || x.lastTradeAt > a) ? x.lastTradeAt : a), null),
     }
-    panel.messages.push(ownMaster.active
-      ? { level: 'success', text: `És trader mestre. As tuas operações são copiadas por ${stats.followers} seguidor(es).` }
+    panel.messages.push(active
+      ? { level: 'success', text: `És trader mestre. As tuas operações são copiadas por ${followers} seguidor(es).` }
       : { level: 'warning', text: 'És trader mestre, mas estás inativo. O admin tem de te ativar.' })
     panel.actions.push(ACTIONS.submitPat)
     return panel
   }
 
-  // ── 4) Lista de mestres compatíveis ──
-  const available = (await CopyService.listMasters())
-    .filter((m) => m.active && m.status === 'ok' && m.accountType === pat.accountType)
+  // ── 4) Lista de mestres (qualquer tipo de conta: o seguidor copia na sua) ──
+  const available = (await CopyService.listMasters()).filter((m) => m.active && m.status === 'ok')
   panel.masters = await Promise.all(available.map(masterCard))
 
   // ── 5) A seguir alguém? ──
@@ -427,8 +428,8 @@ export async function buildCopyPanel(userId: string): Promise<CopyPanel> {
   // ── 6) Escolher mestre ──
   panel.step = 'choose_master'
   panel.messages.push(panel.masters.length
-    ? { level: 'info', text: 'Escolhe um trader para copiar. As operações dele passam a ser feitas na tua conta automaticamente.' }
-    : { level: 'info', text: `Ainda não há traders disponíveis para conta ${pat.accountType}. Volta mais tarde.` })
+    ? { level: 'info', text: 'Escolhe um trader para copiar. As operações dele são feitas na tua conta (demo ou real), seja qual for a conta em que ele opera.' }
+    : { level: 'info', text: 'Ainda não há traders disponíveis. Volta mais tarde.' })
   panel.actions.push(ACTIONS.follow, ACTIONS.removePat)
   if (history.length) panel.actions.push(ACTIONS.history)
   return panel

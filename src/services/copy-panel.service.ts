@@ -24,7 +24,7 @@ import logger from '@utils/logger.js'
 import { UserService } from '@services/user.service.js'
 import {
   CopyService, DerivPat, DerivPatError,
-  type CopyHistoryEntry, type CopyMaster, type PatInfo,
+  type CopyHistoryEntry, type CopyMaster, type PatInfo, type AccountType,
 } from './copy.service.js'
 
 const CACHE_MS           = 20_000
@@ -101,6 +101,8 @@ export interface CopyPanel {
     patLast4: string
     patStatus: 'valid' | 'invalid'
   } | null
+  // Contas do PAT guardado (só no step "master"), para trocar sem novo PAT.
+  accountOptions: Array<{ account_id: string; account_type: AccountType; currency: string; balance: number | null }> | null
   following: {
     master: PanelMasterCard
     masterAvailable: boolean
@@ -149,6 +151,11 @@ const ACTIONS = {
     id: 'unfollow', label: 'Parar de copiar', method: 'POST', path: '/api/copy/unfollow',
     confirm: 'Parar de copiar este trader? Operações já abertas continuam até fechar.',
   },
+  switchAccount: {
+    id: 'switch_account', label: 'Trocar conta de operação', method: 'POST', path: '/api/copy/account',
+    body: { accountId: 'string' },
+    confirm: 'Trocar a conta de operação? Os teus seguidores mantêm-se e passam a copiar a conta nova.',
+  },
   history: {
     id: 'history', label: 'Ver histórico completo', method: 'GET', path: '/api/copy/history?limit=100',
   },
@@ -160,11 +167,17 @@ interface DerivSnapshot {
   at: number
   balance: number | null
   results: Map<number, number> | null    // contractId → lucro (só contratos fechados)
+  accounts: NonNullable<CopyPanel['accountOptions']>
   patRejected: boolean
 }
 
 const snapshots = new Map<string, DerivSnapshot>()
 const inflight = new Map<string, Promise<DerivSnapshot>>()
+
+/** Esquece o saldo/resultados em cache (ex.: depois de trocar de conta). */
+export function clearPanelCache(userId: string): void {
+  snapshots.delete(userId)
+}
 
 async function fetchProfitTable(accountId: string, token: string, sinceEpoch: number): Promise<Map<number, number> | null> {
   const url = await DerivPat.getOtpUrl(accountId, token)
@@ -210,12 +223,15 @@ async function fetchProfitTable(accountId: string, token: string, sinceEpoch: nu
 }
 
 async function loadSnapshot(userId: string, pat: PatInfo & { token: string }, sinceEpoch: number): Promise<DerivSnapshot> {
-  const snap: DerivSnapshot = { at: Date.now(), balance: null, results: null, patRejected: false }
+  const snap: DerivSnapshot = { at: Date.now(), balance: null, results: null, accounts: [], patRejected: false }
 
   try {
     const accounts = await DerivPat.getAccounts(pat.token)
     const acc = accounts.find((a) => a.account_id === pat.accountId)
     snap.balance = acc ? Number(acc.balance) : null
+    snap.accounts = accounts
+      .filter((a) => a.status === 'active')
+      .map((a) => ({ account_id: a.account_id, account_type: a.account_type, currency: a.currency, balance: Number(a.balance) }))
   } catch (err) {
     // 400 = PAT recusado pela Deriv (401/403). Outros erros são temporários.
     if (err instanceof DerivPatError && err.statusCode === 400) {
@@ -308,6 +324,7 @@ export async function buildCopyPanel(userId: string): Promise<CopyPanel> {
     step: 'pat_required',
     user: { name: user?.fullName ?? '', email: user?.email ?? '' },
     account: null,
+    accountOptions: null,
     following: null,
     masterView: null,
     summary: null,
@@ -389,7 +406,9 @@ export async function buildCopyPanel(userId: string): Promise<CopyPanel> {
     panel.messages.push(active
       ? { level: 'success', text: `És trader mestre. As tuas operações são copiadas por ${followers} seguidor(es).` }
       : { level: 'warning', text: 'És trader mestre, mas estás inativo. O admin tem de te ativar.' })
+    panel.accountOptions = snap.accounts
     panel.actions.push(ACTIONS.submitPat)
+    if (snap.accounts.length > 1) panel.actions.push(ACTIONS.switchAccount)
     return panel
   }
 

@@ -1038,7 +1038,7 @@ async function authenticateClient(ws: WebSocket, token: string, accountId?: stri
       if (!sessions.has(ws)) return false;
 
       const existingWs = sessionsByAccount.get(targetAccountId);
-      if (existingWs && existingWs !== ws) {
+            if (process.env.ALLOW_MULTI_SESSION !== '1' && existingWs && existingWs !== ws) {
         logger.warn('[WS] Sessão duplicada detectada, a fechar a antiga', { accountId: targetAccountId });
         await cleanupSession(existingWs);
         existingWs.close(1001, 'Sessão substituída por nova conexão');

@@ -60,7 +60,7 @@ router.get('/masters', async (_req: Request, res: Response, next: NextFunction) 
 router.post('/masters', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const input = CreateMasterSchema.parse(req.body)
-    const master = await CopyService.createMaster(input)
+    const master = await CopyService.createMaster({ ...input, userId: input.userId as string })
     await CopyEngine.sync()
     res.status(201).json({ success: true, master })
   } catch (err) {

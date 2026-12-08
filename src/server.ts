@@ -30,6 +30,9 @@ import labelsRoutes            from '@routes/labels.routes.js';
 import adminUsersRoutes        from '@routes/admin-users.routes.js';
 import notificationsRoutes     from '@routes/notifications.routes.js';
 import adminNotificationsRoutes from '@routes/admin-notifications.routes.js';
+import copyRoutes              from '@routes/copy.routes.js';
+import adminCopyRoutes         from '@routes/admin-copy.routes.js';
+import { CopyEngine }          from '@services/copy-engine.service.js';
 import { DerivAPIService, DerivTokenExpiredError, isHandshakeRateLimited } from '@services/deriv-api.service.js';
 import { BotManager }      from './bots/bot.manager.js';
 import { BotCatalog }      from './bots/bot-catalog.js';
@@ -1386,6 +1389,8 @@ app.get('/api/online-count', (_req, res) => {
   res.json({ count: authenticated, totalConnections: wss.clients.size });
 });
 
+app.use('/api/admin/copy',           adminCopyRoutes);
+app.use('/api/copy',                 copyRoutes);
 app.use('/api/auth',                 authRoutes);
 app.use('/api/accounts',             accountRoutes);
 app.use('/api/trading',              tradingRoutes);
@@ -1408,6 +1413,7 @@ const startServer = async () => {
     await seedBotCatalog();
     server.listen(config.server.port, config.server.host, () => {
       logger.info('Servidor iniciado', { port: config.server.port, maxSessions: MAX_SESSIONS });
+      void CopyEngine.sync();
     });
   } catch (error) {
     logger.error('Falha ao iniciar servidor', { error });
@@ -1422,6 +1428,7 @@ const gracefulShutdown = async (signal: string) => {
   logger.info(`${signal} recebido, a encerrar...`);
   const forceExit = setTimeout(() => process.exit(1), 30_000);
   forceExit.unref?.();
+  CopyEngine.stopAll();
   await Promise.allSettled([...sessions.keys()].map(async (clientWs) => {
     await cleanupSession(clientWs);
     clientWs.close();

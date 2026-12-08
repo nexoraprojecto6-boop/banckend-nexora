@@ -1,28 +1,12 @@
-// ============================================================
-// NEXORA FOREX — Deriv WS Adapter v3 (auto_* da Deriv)
-// ============================================================
-// A Deriv executa o ciclo de compras (auto_start). Este adaptador:
-//   • inicia/retoma o acompanhamento de um run (subscribe:1)
-//   • pausa / retoma / pára o run
-//   • lê o resultado real de cada contrato (proposal_open_contract)
-// Já não existe buy/proposal/ticks aqui.
-// ============================================================
-
+// NEXORA FOREX — Deriv WS Adapter v3 (auto_* + Operar Manual)
 import { WebSocket } from 'ws';
 import {
-  AutoHandlers,
-  AutoRunInfo,
-  AutoStartParams,
-  ContractOutcome,
-  DerivWsAdapter,
-  ManualBuyParams,
+  AutoHandlers, AutoRunInfo, AutoStartParams, ContractOutcome, DerivWsAdapter, ManualBuyParams,
 } from './bot.types.js';
 import { getMessageRouter } from './message-router.js';
 import { nextReqId } from '@utils/req-id.js';
 import { roundToCurrency } from '@utils/currency.js';
 import logger from '@utils/logger.js';
-
-// ─── Erro tipado da Deriv ────────────────────────────────────
 
 export class DerivApiError extends Error {
   readonly code: string;
@@ -47,10 +31,6 @@ const DEFAULT_WAIT_MS = 30 * 60_000;
 const backoffMs = (attempt: number) => Math.min(250 * 2 ** attempt, 5_000);
 const UNIT: Record<string, string> = { ticks: 't', t: 't', s: 's', m: 'm', h: 'h', d: 'd' };
 
-// ─── Parse do objecto "run" (defensivo) ──────────────────────
-// A resposta traz o run dentro de auto_start / auto_get / auto_pause /
-// auto_resume / auto_stop. Procuramos o 1.º objecto com run_id.
-
 function toContractId(c: unknown): string | null {
   if (c === null || c === undefined) return null;
   if (typeof c === 'string' || typeof c === 'number') return String(c);
@@ -70,27 +50,24 @@ export function parseRun(msg: Record<string, unknown>): AutoRunInfo | null {
     if (typeof r.run_id !== 'string') continue;
 
     const contracts = Array.isArray(r.contracts) ? r.contracts : [];
-    const contractIds = contracts.map(toContractId).filter((x): x is string => x !== null);
-    const status = r.status === 'paused' || r.status === 'stopped' ? r.status : 'running';
-
     return {
       runId: r.run_id,
-      status,
+      status: r.status === 'paused' || r.status === 'stopped' ? r.status : 'running',
       stopReason: r.stop_reason as AutoRunInfo['stopReason'],
       stopReasonCode: typeof r.stop_reason_code === 'string' ? r.stop_reason_code : undefined,
       totalStake: num(r.total_stake),
       totalPayout: num(r.total_payout),
-      contractIds,
+      contractIds: contracts.map(toContractId).filter((x): x is string => x !== null),
     };
   }
   return null;
 }
 
-// ─── Factory ─────────────────────────────────────────────────
+export const contractListeners = new Map<string, (poc: Record<string, unknown>) => void>();
 
 export function createDerivWsAdapter(
   getDerivWs: () => WebSocket | null,
-  _options: { directBuy?: boolean } = {}, // mantido por compatibilidade com server.ts
+  _options: { directBuy?: boolean } = {},
 ): DerivWsAdapter {
   const watchers = new Map<string, Promise<ContractOutcome>>();
 
@@ -104,14 +81,7 @@ export function createDerivWsAdapter(
     }
   }
 
-  // ──────────────────────────────────────────────────────────
-  // auto_start
-  // ──────────────────────────────────────────────────────────
-
-  async function autoStart(
-    params: AutoStartParams,
-    h: AutoHandlers,
-  ): Promise<{ run: AutoRunInfo; detach: () => void }> {
+  async function autoStart(params: AutoStartParams, h: AutoHandlers): Promise<{ run: AutoRunInfo; detach: () => void }> {
     const router = getMessageRouter(await requireOpenWs());
 
     return new Promise((resolve, reject) => {
@@ -122,9 +92,14 @@ export function createDerivWsAdapter(
         if (!first) return;
         first = false;
         handle?.close();
-        // O run pode ter arrancado: o bot deve reconciliar antes de repetir.
         reject(new Error('Timeout no auto_start — estado do run desconhecido, verifique antes de repetir'));
       }, FIRST_RESPONSE_MS);
+
+      const failFirst = (err: Error) => {
+        first = false;
+        clearTimeout(timer);
+        reject(err);
+      };
 
       handle = router.openStream(
         `auto:${params.tag}`,
@@ -150,31 +125,17 @@ export function createDerivWsAdapter(
             }
           },
           onError: (err) => {
-            if (first) {
-              first = false;
-              clearTimeout(timer);
-              reject(toDerivApiError(err, 'Erro no auto_start'));
-            } else {
-              h.onError(toDerivApiError(err, 'Erro no stream do run'));
-            }
+            if (first) failFirst(toDerivApiError(err, 'Erro no auto_start'));
+            else h.onError(toDerivApiError(err, 'Erro no stream do run'));
           },
           onDisconnect: () => {
-            if (first) {
-              first = false;
-              clearTimeout(timer);
-              reject(new Error('Ligação caiu durante o auto_start — estado do run desconhecido'));
-            } else {
-              h.onDisconnect();
-            }
+            if (first) failFirst(new Error('Ligação caiu durante o auto_start — estado do run desconhecido'));
+            else h.onDisconnect();
           },
         },
       );
     });
   }
-
-  // ──────────────────────────────────────────────────────────
-  // auto_get + subscribe (re-anexar após reconexão)
-  // ──────────────────────────────────────────────────────────
 
   function autoAttach(tag: string, runId: string, h: AutoHandlers): { detach: () => void } {
     const ws = getDerivWs();
@@ -182,8 +143,7 @@ export function createDerivWsAdapter(
       const t = setTimeout(() => h.onDisconnect(), 0);
       return { detach: () => clearTimeout(t) };
     }
-    const router = getMessageRouter(ws);
-    const handle = router.openStream(
+    const handle = getMessageRouter(ws).openStream(
       `auto:${tag}`,
       { auto_get: 1, run_id: runId },
       {
@@ -198,14 +158,7 @@ export function createDerivWsAdapter(
     return { detach: () => handle.close() };
   }
 
-  // ──────────────────────────────────────────────────────────
-  // auto_pause | auto_resume | auto_stop
-  // ──────────────────────────────────────────────────────────
-
-  async function autoControl(
-    action: 'pause' | 'resume' | 'stop',
-    runId: string,
-  ): Promise<AutoRunInfo> {
+  async function autoControl(action: 'pause' | 'resume' | 'stop', runId: string): Promise<AutoRunInfo> {
     const router = getMessageRouter(await requireOpenWs());
     let msg: Record<string, unknown>;
     try {
@@ -218,16 +171,12 @@ export function createDerivWsAdapter(
     return run;
   }
 
-  // ──────────────────────────────────────────────────────────
-  // Resultado real de um contrato (proposal_open_contract)
-  // ──────────────────────────────────────────────────────────
-
   function watchContract(contractId: string, maxWaitMs = DEFAULT_WAIT_MS): Promise<ContractOutcome> {
     const existing = watchers.get(contractId);
     if (existing) return existing;
     const p = doWatch(contractId, maxWaitMs);
     watchers.set(contractId, p);
-    const cleanup = () => { watchers.delete(contractId); };
+    const cleanup = () => { watchers.delete(contractId); contractListeners.delete(contractId); };
     p.then(cleanup, cleanup);
     return p;
   }
@@ -270,19 +219,28 @@ export function createDerivWsAdapter(
             onMessage: (msg) => {
               const poc = msg.proposal_open_contract as Record<string, unknown> | undefined;
               if (!poc || String(poc.contract_id) !== contractId) return;
+              contractListeners.get(contractId)?.(poc);
 
               const status = typeof poc.status === 'string' ? poc.status : null;
               const closed =
                 Number(poc.is_sold) === 1 ||
                 status === 'sold' || status === 'won' || status === 'lost' || status === 'cancelled';
-              if (!closed) return;
+              const entry = poc.entry_spot ?? poc.entry_tick;
+
+              if (!closed) {
+                // Envia a entrada e a barreira reais ao frontend (reencaminhado pelo server.ts)
+                const update = JSON.stringify({
+                  msg_type: 'manual_contract',
+                  payload: { contractId, profit: num(poc.profit), entrySpot: entry, barrier: poc.barrier },
+                });
+                setImmediate(() => ws.emit('message', Buffer.from(update)));
+                return;
+              }
 
               const buyPrice = num(poc.buy_price);
               const hasSell = poc.sell_price !== null && poc.sell_price !== undefined && poc.sell_price !== '';
               const profit = Number((hasSell ? num(poc.sell_price) - buyPrice : num(poc.profit)).toFixed(8));
               const won = status === 'won' ? true : status === 'lost' ? false : profit > 0;
-
-              const entry = poc.entry_spot ?? poc.entry_tick;
               const exit = poc.exit_spot ?? poc.exit_tick;
               const exitStr = exit == null ? undefined : String(exit);
               const last = exitStr?.slice(-1);
@@ -305,10 +263,6 @@ export function createDerivWsAdapter(
       attach(0);
     });
   }
-
-  // ──────────────────────────────────────────────────────────
-  // buyContract (Operar Manual) — buy directo
-  // ──────────────────────────────────────────────────────────
 
   async function buyContract(p: ManualBuyParams) {
     const amount = roundToCurrency(p.stake, p.currency);
@@ -354,4 +308,3 @@ export function createDerivWsAdapter(
 
   return { buyContract, autoStart, autoAttach, autoControl, watchContract };
 }
-

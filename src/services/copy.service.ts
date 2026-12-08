@@ -6,10 +6,13 @@
 //      o PAT na Deriv (GET /trading/v1/options/accounts exige scope `trade`),
 //      liga-o a UMA conta e guarda-o cifrado (AES-256-GCM).
 //   2) Admin escolhe, entre utilizadores com PAT válido, quem é trader mestre,
-//      e define posição, confiança (0-100) e lucro somado.
-//   3) Utilizador vê a lista (só mestres do mesmo tipo de conta: demo/real),
-//      escolhe um e espera — o motor (copy-engine.service.ts) replica cada
-//      compra do mestre via bulk-purchase.
+//      e define posição, confiança (0-100) e lucro somado. O mesmo utilizador
+//      (mesma conta) pode ser promovido várias vezes, cada uma com nome e
+//      posição próprios (perfis diferentes).
+//   3) Utilizador vê a lista, escolhe um e espera — o motor
+//      (copy-engine.service.ts) replica cada compra do mestre, na conta do
+//      próprio seguidor (demo ou real), via bulk-purchase. O tipo de conta
+//      do mestre não limita quem o pode seguir.
 //
 // Chaves Redis (com fallback em memória, como o user.service.ts):
 //   copy:pat:{userId}              -> JSON StoredPat (token cifrado)
@@ -100,6 +103,7 @@ export interface CopyHistoryEntry {
 /** Seguidor pronto para o motor (token já decifrado, só em memória). */
 export interface FollowerTarget {
   userId: string
+  masterId: string              // perfil de mestre que este utilizador segue
   accountId: string
   accountType: AccountType
   currency: string
@@ -392,9 +396,8 @@ export class CopyService {
     await kvSet(K.patAccount(account.account_id), userId)
     await setAdd(K.pats, userId)
 
-    // Se este utilizador é mestre, atualiza a conta do mestre e reativa-o.
-    const master = await this.findMasterByUser(userId)
-    if (master) {
+    // Se este utilizador tem perfis de mestre, atualiza a conta de TODOS e reativa-os.
+    for (const master of await this.findMastersByUser(userId)) {
       master.accountId = stored.accountId
       master.accountType = stored.accountType
       master.currency = stored.currency
@@ -453,8 +456,14 @@ export class CopyService {
     return list.sort((a, b) => a.position - b.position || (b.profitTotal ?? 0) - (a.profitTotal ?? 0))
   }
 
+  /** Primeiro perfil de mestre do utilizador (serve para saber se é mestre). */
   static async findMasterByUser(userId: string): Promise<CopyMaster | null> {
     return (await this.listMasters()).find((m) => m.userId === userId) ?? null
+  }
+
+  /** Todos os perfis de mestre da mesma conta/utilizador. */
+  static async findMastersByUser(userId: string): Promise<CopyMaster[]> {
+    return (await this.listMasters()).filter((m) => m.userId === userId)
   }
 
   static async getMasterStats(id: string): Promise<{ copiedTrades: number; lastTradeAt: number | null; followers: number }> {
@@ -471,16 +480,21 @@ export class CopyService {
     await hashSet(K.masterStats(id), 'lastTradeAt', String(Date.now()))
   }
 
-  /** Utilizadores com PAT válido que ainda não são mestres (candidatos para o admin). */
-  static async listCandidates(): Promise<Array<{ userId: string; email: string; fullName: string } & PatInfo>> {
+  /**
+   * Utilizadores com PAT válido que o admin pode promover. Quem já é mestre
+   * continua na lista (pode ser promovido outra vez com outro nome/posição);
+   * `promotions` diz quantos perfis já tem.
+   */
+  static async listCandidates(): Promise<Array<{ userId: string; email: string; fullName: string; promotions: number } & PatInfo>> {
     const [userIds, masters] = await Promise.all([setMembers(K.pats), this.listMasters()])
-    const masterUsers = new Set(masters.map((m) => m.userId))
-    const out: Array<{ userId: string; email: string; fullName: string } & PatInfo> = []
+    const promotions = new Map<string, number>()
+    for (const m of masters) promotions.set(m.userId, (promotions.get(m.userId) ?? 0) + 1)
+
+    const out: Array<{ userId: string; email: string; fullName: string; promotions: number } & PatInfo> = []
     for (const userId of userIds) {
-      if (masterUsers.has(userId)) continue
       const [pat, user] = await Promise.all([this.getPatInfo(userId), UserService.findById(userId)])
       if (!pat || pat.status !== 'valid' || !user || user.status === 'blocked') continue
-      out.push({ ...pat, userId, email: user.email, fullName: user.fullName })
+      out.push({ ...pat, userId, email: user.email, fullName: user.fullName, promotions: promotions.get(userId) ?? 0 })
     }
     return out
   }
@@ -496,7 +510,6 @@ export class CopyService {
     const user = await UserService.findById(input.userId)
     if (!user) throw new NotFoundError('Utilizador não encontrado')
     if (user.status === 'blocked') throw new ConflictError('Utilizador bloqueado não pode ser trader mestre')
-    if (await this.findMasterByUser(user.id)) throw new ConflictError('Este utilizador já é trader mestre')
 
     // PAT obrigatório e revalidado agora na Deriv.
     let pat: PatInfo & { token: string }
@@ -583,14 +596,11 @@ export class CopyService {
   }
 
   static async follow(userId: string, masterId: string, stake: number | null): Promise<FollowInfo> {
-    const pat = await this.requirePat(userId)
+    await this.requirePat(userId)
     const master = await this.getMaster(masterId)
     if (!master || !master.active || master.status !== 'ok') throw new NotFoundError('Trader mestre indisponível')
     if (master.userId === userId) throw new ConflictError('Não podes seguir-te a ti próprio')
     if (await this.findMasterByUser(userId)) throw new ConflictError('Um trader mestre não pode seguir outro')
-    if (master.accountType !== pat.accountType) {
-      throw new ConflictError(`Este trader opera em conta ${master.accountType}; a tua conta é ${pat.accountType}.`)
-    }
 
     const current = await this.getFollow(userId)
     if (current && current.masterId !== masterId) await setRem(K.followers(current.masterId), userId)
@@ -610,7 +620,10 @@ export class CopyService {
     logger.info('[Copy] Deixou de seguir', { userId, masterId: current.masterId })
   }
 
-  /** Seguidores prontos para o motor (PAT válido e mesmo tipo de conta). */
+  /**
+   * Seguidores prontos para o motor (PAT válido). Cada um copia na sua própria
+   * conta (demo ou real), seja qual for a conta em que o mestre opera.
+   */
   static async getFollowerTargets(master: CopyMaster): Promise<FollowerTarget[]> {
     const out: FollowerTarget[] = []
     for (const userId of await setMembers(K.followers(master.id))) {
@@ -621,9 +634,9 @@ export class CopyService {
       }
       try {
         const pat = await this.requirePat(userId)
-        if (pat.accountType !== master.accountType) continue
         out.push({
           userId,
+          masterId: master.id,
           accountId: pat.accountId,
           accountType: pat.accountType,
           currency: pat.currency,

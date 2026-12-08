@@ -34,7 +34,7 @@ export const LocalLoginSchema = z.object({
 
 // Área escolhida após o login (null = voltar ao ecrã de escolha)
 export const UserModeSchema = z.object({
-  mode: z.enum(['copy_trader', 'trade_bot']).nullable(),
+  mode: z.enum(['copy_trader', 'trade_bot', 'binary_options']).nullable(),
 });
 
 // Trading Schemas

@@ -410,6 +410,50 @@ export class CopyService {
     return toPatInfo(stored)
   }
 
+  /**
+   * Troca a conta de operação usando o PAT já guardado (sem pedir o PAT de novo).
+   * Os seguidores ficam ligados ao perfil de mestre (copy:followers:{masterId}),
+   * por isso continuam a seguir e passam a copiar a conta nova.
+   */
+  static async switchAccount(userId: string, accountId: string): Promise<PatInfo> {
+    const stored = parse<StoredPat>(await kvGet(K.pat(userId)))
+    if (!stored || stored.status !== 'valid') throw new PatRequiredError()
+    if (stored.accountId === accountId) return toPatInfo(stored)
+
+    const { token } = await this.requirePat(userId)
+    const accounts = await DerivPat.getAccounts(token).catch(async (err) => {
+      if (err instanceof DerivPatError && err.statusCode === 400) await this.markPatInvalid(userId)
+      throw err
+    })
+    const account = accounts.find((a) => a.account_id === accountId && a.status === 'active')
+    if (!account) throw new DerivPatError('Esta conta não pertence ao teu PAT ou não está ativa.', 400)
+
+    const owner = await kvGet(K.patAccount(account.account_id))
+    if (owner && owner !== userId) throw new ConflictError('Esta conta Deriv já está ligada a outro utilizador.')
+
+    const now = Date.now()
+    await kvDel(K.patAccount(stored.accountId))
+    stored.accountId = account.account_id
+    stored.accountType = account.account_type
+    stored.currency = account.currency
+    stored.updatedAt = now
+    await kvSet(K.pat(userId), JSON.stringify(stored))
+    await kvSet(K.patAccount(account.account_id), userId)
+
+    // Perfis de mestre passam para a conta nova; os seguidores não são tocados.
+    for (const master of await this.findMastersByUser(userId)) {
+      master.accountId = stored.accountId
+      master.accountType = stored.accountType
+      master.currency = stored.currency
+      master.status = 'ok'
+      master.updatedAt = now
+      await kvSet(K.master(master.id), JSON.stringify(master))
+    }
+
+    logger.info('[Copy] Conta trocada', { userId, accountId: stored.accountId, accountType: stored.accountType })
+    return toPatInfo(stored)
+  }
+
   static async getPatInfo(userId: string): Promise<PatInfo | null> {
     const p = parse<StoredPat>(await kvGet(K.pat(userId)))
     return p ? toPatInfo(p) : null

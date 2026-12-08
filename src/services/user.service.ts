@@ -59,7 +59,8 @@ export interface LocalUser {
 export type PublicUser = Omit<LocalUser, 'passwordHash'>
 
 /** Área escolhida após o login. null = ainda não escolheu. */
-export type UserMode = 'copy_trader' | 'trade_bot'
+export type UserMode = 'copy_trader' | 'trade_bot' | 'binary_options'
+const USER_MODES: readonly string[] = ['copy_trader', 'trade_bot', 'binary_options']
 
 function toPublic(user: LocalUser): PublicUser {
   const { passwordHash, ...rest } = user
@@ -299,7 +300,7 @@ export class UserService {
     if (isRedisConnected()) {
       try {
         const v = await getRedisClient().get(modeKey(id))
-        return v === 'copy_trader' || v === 'trade_bot' ? v : null
+        return v && USER_MODES.includes(v) ? (v as UserMode) : null
       } catch (err) {
         logger.warn('[UserService] Falha ao ler área no Redis, a usar memória', { err })
       }

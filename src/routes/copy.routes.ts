@@ -118,13 +118,13 @@ router.delete('/pat', async (req: Request, res: Response, next: NextFunction) =>
 })
 
 // ── GET /api/copy/masters ─────────────────────────────────────
-// Só mestres ativos e do mesmo tipo de conta (demo/real) do utilizador.
+// Todos os mestres ativos. O tipo de conta do mestre (demo/real) não limita:
+// cada seguidor copia na sua própria conta.
 router.get('/masters', requirePat, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = req.localUser!.sub
-    const pat = await CopyService.getPatInfo(userId)
     const masters = (await CopyService.listMasters())
-      .filter((m) => m.active && m.status === 'ok' && m.userId !== userId && m.accountType === pat?.accountType)
+      .filter((m) => m.active && m.status === 'ok' && m.userId !== userId)
 
     const list = await Promise.all(masters.map(async (m) => {
       const stats = await CopyService.getMasterStats(m.id)

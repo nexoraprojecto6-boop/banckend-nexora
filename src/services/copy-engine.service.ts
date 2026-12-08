@@ -1,13 +1,20 @@
 // ============================================================
 // NEXORA — Copy Trader: motor de cópia
 //
-// Para cada trader mestre ativo:
+// Para cada CONTA Deriv de trader mestre com pelo menos um perfil ativo:
 //   1) POST /trading/v1/options/accounts/{accountId}/otp com o PAT do mestre
 //   2) liga ao URL devolvido e subscreve { transaction: 1, subscribe: 1 }
 //   3) em cada compra (action = "buy") lê o contrato com
 //      proposal_open_contract e monta os mesmos parâmetros
 //   4) replica nos seguidores com bulk-purchase (máx. 100 contas por pedido),
 //      agrupados por tipo de conta + moeda + valor de entrada
+//
+// A mesma conta pode ter vários perfis de mestre (nomes/posições diferentes):
+// há UMA escuta por conta, e cada compra é copiada para os seguidores de
+// todos os perfis dessa conta (cada seguidor copia só o perfil que escolheu).
+//
+// O tipo de conta do mestre (demo/real) não limita nada: cada seguidor copia
+// na sua própria conta (demo ou real), via bulk-purchase/{tipo da conta dele}.
 //
 // Não importa onde o mestre opera (app, bot, site da Deriv): tudo o que for
 // comprado na conta dele é copiado.
@@ -123,7 +130,7 @@ function needsEntrySpot(poc: Poc): boolean {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
-// ─── Escuta de um trader mestre ───────────────────────────────
+// ─── Escuta de uma conta de trader mestre ─────────────────────
 
 class MasterListener {
   private ws: WebSocket | null = null
@@ -136,7 +143,11 @@ class MasterListener {
   private pending = new Map<number, (msg: Poc) => void>()
   private seen = new Set<number>()
 
-  constructor(public master: CopyMaster, private token: string) {}
+  /** `masters` = perfis ativos que partilham esta conta Deriv (mesmo utilizador/PAT). */
+  constructor(public masters: CopyMaster[], private token: string) {}
+
+  private get accountId(): string { return this.masters[0].accountId }
+  private get userId(): string { return this.masters[0].userId }
 
   start(): void {
     this.stopped = false
@@ -179,16 +190,16 @@ class MasterListener {
 
     let url: string
     try {
-      url = await DerivPat.getOtpUrl(this.master.accountId, this.token)
+      url = await DerivPat.getOtpUrl(this.accountId, this.token)
     } catch (err) {
       if (err instanceof DerivPatError && err.statusCode === 401) {
-        logger.error('[CopyEngine] PAT do mestre inválido — a parar', { masterId: this.master.id })
-        await CopyService.setMasterStatus(this.master.id, 'pat_invalid')
-        await CopyService.markPatInvalid(this.master.userId)
+        logger.error('[CopyEngine] PAT do mestre inválido — a parar', { accountId: this.accountId })
+        for (const m of this.masters) await CopyService.setMasterStatus(m.id, 'pat_invalid')
+        await CopyService.markPatInvalid(this.userId)
         this.stopped = true
         return
       }
-      logger.warn('[CopyEngine] Falha ao obter OTP, nova tentativa', { masterId: this.master.id, err: (err as Error).message })
+      logger.warn('[CopyEngine] Falha ao obter OTP, nova tentativa', { accountId: this.accountId, err: (err as Error).message })
       this.scheduleReconnect()
       return
     }
@@ -203,14 +214,14 @@ class MasterListener {
       ws.send(JSON.stringify({ transaction: 1, subscribe: 1, req_id: this.nextReqId() }))
       this.pingTimer = setInterval(() => {
         if (Date.now() - this.lastMessageAt > STALE_MS) {
-          logger.warn('[CopyEngine] Ligação parada, a religar', { masterId: this.master.id })
+          logger.warn('[CopyEngine] Ligação parada, a religar', { accountId: this.accountId })
           this.closeSocket()
           this.scheduleReconnect()
           return
         }
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ ping: 1 }))
       }, PING_MS)
-      logger.info('[CopyEngine] A escutar trader mestre', { masterId: this.master.id, accountId: this.master.accountId })
+      logger.info('[CopyEngine] A escutar conta de mestre', { accountId: this.accountId, perfis: this.masters.length })
     })
 
     ws.on('message', (raw) => {
@@ -227,14 +238,14 @@ class MasterListener {
       }
 
       if (msg.msg_type === 'transaction' && msg.error) {
-        logger.error('[CopyEngine] Erro na subscrição de transações', { masterId: this.master.id, error: msg.error })
+        logger.error('[CopyEngine] Erro na subscrição de transações', { accountId: this.accountId, error: msg.error })
         return
       }
 
       const tx = msg.transaction
       if (msg.msg_type === 'transaction' && tx?.action === 'buy' && tx.contract_id) {
         void this.handleBuy(Number(tx.contract_id)).catch((err) =>
-          logger.error('[CopyEngine] Falha ao copiar compra', { masterId: this.master.id, err: (err as Error).message }),
+          logger.error('[CopyEngine] Falha ao copiar compra', { accountId: this.accountId, err: (err as Error).message }),
         )
       }
     })
@@ -246,7 +257,7 @@ class MasterListener {
     })
 
     ws.on('error', (err) => {
-      logger.warn('[CopyEngine] Erro na ligação do mestre', { masterId: this.master.id, err: err.message })
+      logger.warn('[CopyEngine] Erro na ligação do mestre', { accountId: this.accountId, err: err.message })
     })
   }
 
@@ -289,7 +300,10 @@ class MasterListener {
     this.seen.add(contractId)
     if (this.seen.size > SEEN_MAX) this.seen.delete(this.seen.values().next().value as number)
 
-    const followers = await CopyService.getFollowerTargets(this.master)
+    // Seguidores de todos os perfis desta conta (cada um traz o seu masterId).
+    const followers = (await Promise.all(
+      this.masters.map((m) => CopyService.getFollowerTargets(m)),
+    )).flat()
     if (followers.length === 0) return
 
     const poc = await this.readContract(contractId)
@@ -301,15 +315,16 @@ class MasterListener {
     const symbol = String(poc.underlying_symbol ?? '')
 
     if ('skip' in built) {
-      logger.warn('[CopyEngine] Compra não copiada', { masterId: this.master.id, contractId, reason: built.skip })
+      logger.warn('[CopyEngine] Compra não copiada', { accountId: this.accountId, contractId, reason: built.skip })
       await Promise.all(followers.map((f) => CopyService.addHistory(f.userId, {
-        at: Date.now(), masterId: this.master.id, masterContractId: contractId,
+        at: Date.now(), masterId: f.masterId, masterContractId: contractId,
         contractType, symbol, stake: f.stake ?? masterStake, ok: false, error: built.skip,
       })))
       return
     }
 
     // Agrupa por tipo de conta + moeda + valor (um bulk-purchase por grupo).
+    // O tipo de conta é o do SEGUIDOR: demo copia para demo, real para real.
     const groups = new Map<string, { accountType: AccountType; currency: string; stake: number; list: FollowerTarget[] }>()
     for (const f of followers) {
       const stake = f.stake ?? masterStake
@@ -327,7 +342,10 @@ class MasterListener {
         })
       }
     }
-    await CopyService.recordMasterTrade(this.master.id)
+
+    for (const masterId of new Set(followers.map((f) => f.masterId))) {
+      await CopyService.recordMasterTrade(masterId)
+    }
   }
 
   private async purchase(
@@ -346,7 +364,7 @@ class MasterListener {
     }
 
     logger.info('[CopyEngine] bulk-purchase', {
-      masterId: this.master.id, masterContractId, accounts: chunk.length, status: result.status,
+      accountId: this.accountId, masterContractId, accounts: chunk.length, status: result.status,
     })
 
     await Promise.all(chunk.map(async (f, idx) => {
@@ -357,7 +375,7 @@ class MasterListener {
       const error = ok ? undefined : (txError?.message ?? result.error ?? 'Compra não confirmada pela Deriv')
 
       await CopyService.addHistory(f.userId, {
-        at: Date.now(), masterId: this.master.id, masterContractId,
+        at: Date.now(), masterId: f.masterId, masterContractId,
         contractType, symbol, stake: group.stake, ok,
         contractId: ok ? contractId : undefined, error,
       })
@@ -372,45 +390,53 @@ class MasterListener {
 
 // ─── Gestor ───────────────────────────────────────────────────
 
+// Chave = accountId da conta do mestre (uma escuta por conta, vários perfis).
 const listeners = new Map<string, { listener: MasterListener; signature: string }>()
 let syncing: Promise<void> | null = null
 let syncAgain = false
 
 async function doSync(): Promise<void> {
   const masters = (await CopyService.listMasters()).filter((m) => m.active && m.status === 'ok')
-  const wanted = new Set(masters.map((m) => m.id))
 
-  for (const [id, entry] of listeners) {
-    if (!wanted.has(id)) {
+  // Perfis agrupados pela conta Deriv de onde copiam.
+  const byAccount = new Map<string, CopyMaster[]>()
+  for (const m of masters) {
+    const group = byAccount.get(m.accountId) ?? []
+    group.push(m)
+    byAccount.set(m.accountId, group)
+  }
+
+  for (const [accountId, entry] of listeners) {
+    if (!byAccount.has(accountId)) {
       entry.listener.stop()
-      listeners.delete(id)
-      logger.info('[CopyEngine] Mestre parado', { masterId: id })
+      listeners.delete(accountId)
+      logger.info('[CopyEngine] Conta de mestre parada', { accountId })
     }
   }
 
-  for (const master of masters) {
+  for (const [accountId, group] of byAccount) {
     let token: string
     let signature: string
     try {
-      const pat = await CopyService.requirePat(master.userId)
-      if (pat.accountId !== master.accountId) continue
+      const pat = await CopyService.requirePat(group[0].userId)
+      if (pat.accountId !== accountId) continue
       token = pat.token
       signature = `${pat.accountId}|${pat.updatedAt}`
     } catch {
-      await CopyService.setMasterStatus(master.id, 'pat_invalid')
-      listeners.get(master.id)?.listener.stop()
-      listeners.delete(master.id)
+      for (const m of group) await CopyService.setMasterStatus(m.id, 'pat_invalid')
+      listeners.get(accountId)?.listener.stop()
+      listeners.delete(accountId)
       continue
     }
 
-    const current = listeners.get(master.id)
+    const current = listeners.get(accountId)
     if (current && current.signature === signature) {
-      current.listener.master = master      // nome/posição atualizados não exigem religar
+      current.listener.masters = group      // perfis novos/pausados/renomeados não exigem religar
       continue
     }
     current?.listener.stop()
-    const listener = new MasterListener(master, token)
-    listeners.set(master.id, { listener, signature })
+    const listener = new MasterListener(group, token)
+    listeners.set(accountId, { listener, signature })
     listener.start()
   }
 }
@@ -435,7 +461,10 @@ export const CopyEngine = {
     listeners.clear()
   },
 
-  status(): Array<{ masterId: string }> {
-    return [...listeners.keys()].map((masterId) => ({ masterId }))
+  /** Uma entrada por conta Deriv escutada (cada uma pode ter vários perfis). */
+  status(): Array<{ accountId: string; masterIds: string[] }> {
+    return [...listeners.entries()].map(([accountId, { listener }]) => ({
+      accountId, masterIds: listener.masters.map((m) => m.id),
+    }))
   },
 }

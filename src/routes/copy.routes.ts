@@ -17,6 +17,7 @@ import {
   CopyService, PatRequiredError, AccountChoiceRequiredError,
 } from '@services/copy.service.js'
 import { CopyEngine } from '@services/copy-engine.service.js'
+import { buildCopyPanel } from '@services/copy-panel.service.js'
 
 const router: Router = Router()
 
@@ -53,6 +54,17 @@ async function requirePat(req: Request, res: Response, next: NextFunction) {
 }
 
 router.use(requireLocalAuth)
+
+// ── GET /api/copy/panel ───────────────────────────────────────
+// Painel completo do utilizador (ver copy-panel.service.ts). Funciona sem
+// PAT: nesse caso devolve step "pat_required" e só a ação de enviar o PAT.
+router.get('/panel', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.json(await buildCopyPanel(req.localUser!.sub))
+  } catch (err) {
+    next(err)
+  }
+})
 
 // ── GET /api/copy/status ──────────────────────────────────────
 router.get('/status', async (req: Request, res: Response, next: NextFunction) => {

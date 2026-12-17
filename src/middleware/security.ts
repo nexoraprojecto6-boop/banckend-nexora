@@ -16,6 +16,9 @@ export const helmetMiddleware = helmet({
       imgSrc: ["'self'", 'data:', 'https:'],
     },
   },
+  // FIX: o frontend está noutro domínio. O valor por defeito do Helmet
+  // ('same-origin') causa ERR_BLOCKED_BY_RESPONSE.NotSameOrigin.
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
   hsts: {
     maxAge: 31536000,
     includeSubDomains: true,
@@ -32,6 +35,8 @@ export const helmetMiddleware = helmet({
 // "www." — evita bloquear pedidos por engano quando o DNS aponta as
 // duas formas (nexoraforex.pro e www.nexoraforex.pro) mas só uma
 // delas foi definida nas env vars.
+// Devolve sempre "protocolo//host", sem "/" no fim, que é o formato
+// do cabeçalho Origin enviado pelo browser.
 function withWwwVariants(url: string): string[] {
   try {
     const u = new URL(url);
@@ -55,6 +60,7 @@ const configuredOrigins = [
   config.frontend.prodUrl,
   'http://localhost:3000',
   'http://localhost:3001',
+  'http://localhost:5173', // Vite (desenvolvimento local)
 ];
 
 const allowedOrigins = Array.from(
@@ -67,6 +73,7 @@ export const corsMiddleware = cors({
     if (!origin || allowedOrigins.includes(origin)) {
       callback(null, true);
     } else {
+      logger.warn('CORS bloqueado', { origin });
       callback(new Error('CORS not allowed'));
     }
   },

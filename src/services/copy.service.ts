@@ -333,11 +333,16 @@ export const DerivPat = {
     contractParameters: Record<string, unknown>,
     accounts: Array<{ account_id: string; token: string }>,
   ): Promise<{ status: number; transactions: Array<Record<string, unknown>>; error?: string }> {
-    const res = await http.post(
-      `/trading/v1/options/contracts/bulk-purchase/${accountType}`,
-      { contract_parameters: contractParameters, accounts },
-      { headers: { 'Deriv-App-ID': config.deriv.appId, 'Content-Type': 'application/json' } },
-    )
+    let res
+    for (let i = 0; ; i++) {
+      res = await http.post(
+        `/trading/v1/options/contracts/bulk-purchase/${accountType}`,
+        { contract_parameters: contractParameters, accounts },
+        { headers: { 'Deriv-App-ID': config.deriv.appId, 'Content-Type': 'application/json' } },
+      )
+      if (res.status !== 429 || i === 2) break
+      await new Promise((r) => setTimeout(r, 500 * 2 ** i))
+    }
     const transactions = (res.data?.data?.transactions ?? []) as Array<Record<string, unknown>>
     return {
       status: res.status,

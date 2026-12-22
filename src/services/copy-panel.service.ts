@@ -19,6 +19,7 @@
 // Ambos ficam em cache 20 s por utilizador para não gastar OTPs.
 // ============================================================
 
+import { liveBalance } from './copy-balance.service.js'
 import { WebSocket } from 'ws'
 import logger from '@utils/logger.js'
 import { UserService } from '@services/user.service.js'
@@ -27,8 +28,9 @@ import {
   type CopyHistoryEntry, type CopyMaster, type PatInfo, type AccountType,
 } from './copy.service.js'
 
-const CACHE_MS           = 20_000
-const REFRESH_AFTER_MS   = 15_000
+const CACHE_MS           = 60_000
+const RESULTS_MS         = 5 * 60_000
+const REFRESH_AFTER_MS   = 5_000
 const PROFIT_TIMEOUT_MS  = 7_000
 const RECENT_LIMIT       = 20
 const HISTORY_WINDOW     = 100
@@ -222,6 +224,8 @@ async function fetchProfitTable(accountId: string, token: string, sinceEpoch: nu
   })
 }
 
+const resultsCache = new Map<string, { at: number; accountId: string; map: Map<number, number> }>()
+
 async function loadSnapshot(userId: string, pat: PatInfo & { token: string }, sinceEpoch: number): Promise<DerivSnapshot> {
   const snap: DerivSnapshot = { at: Date.now(), balance: null, results: null, accounts: [], patRejected: false }
 
@@ -242,10 +246,16 @@ async function loadSnapshot(userId: string, pat: PatInfo & { token: string }, si
   }
 
   if (sinceEpoch > 0) {
-    try {
-      snap.results = await fetchProfitTable(pat.accountId, pat.token, sinceEpoch)
-    } catch (err) {
-      logger.warn('[CopyPanel] Resultados indisponíveis', { userId, err: (err as Error).message })
+    const old = resultsCache.get(userId)
+    if (old && old.accountId === pat.accountId && Date.now() - old.at < RESULTS_MS) {
+      snap.results = old.map
+    } else {
+      try {
+        snap.results = await fetchProfitTable(pat.accountId, pat.token, sinceEpoch)
+        if (snap.results) resultsCache.set(userId, { at: Date.now(), accountId: pat.accountId, map: snap.results })
+      } catch (err) {
+        logger.warn('[CopyPanel] Resultados indisponíveis', { userId, err: (err as Error).message })
+      }
     }
   }
   return snap
@@ -377,7 +387,7 @@ export async function buildCopyPanel(userId: string): Promise<CopyPanel> {
     panel.actions.push(ACTIONS.submitPat, ACTIONS.removePat)
     return panel
   }
-  account.balance = snap.balance
+  account.balance = liveBalance(userId, pat.accountId, pat.token) ?? snap.balance
 
   const trades = history.map((e) => toTrade(e, snap.results))
   panel.recent = trades.slice(0, RECENT_LIMIT)

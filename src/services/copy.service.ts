@@ -362,8 +362,14 @@ export class CopyService {
     const accounts = (await DerivPat.getAccounts(token)).filter((a) => a.status === 'active')
     if (accounts.length === 0) throw new DerivPatError('Nenhuma conta ativa associada a este PAT.', 400)
 
+    // Mestre escolhe a conta (pode ser demo). Seguidor: sempre a conta real, automática.
+    const isMaster = !!(await this.findMasterByUser(userId))
     let account: DerivAccount | undefined
-    if (accountId) {
+    if (!isMaster) {
+      const real = accounts.filter((a) => a.account_type === 'real')
+      account = real.find((a) => a.currency === 'USD') ?? real[0]
+      if (!account) throw new DerivPatError('O Copy Trade só funciona com conta real. Este PAT não tem nenhuma conta real ativa.', 400)
+    } else if (accountId) {
       account = accounts.find((a) => a.account_id === accountId)
       if (!account) throw new DerivPatError('Esta conta não pertence ao PAT enviado.', 400)
     } else if (accounts.length === 1) {
@@ -548,6 +554,30 @@ export class CopyService {
     return out
   }
 
+  /** Utilizadores (não mestres) com PAT de conta demo, para o admin remover. */
+  static async listDemoAccounts(): Promise<Array<{ userId: string; email: string; fullName: string; accountId: string }>> {
+    const [userIds, masters] = await Promise.all([setMembers(K.pats), this.listMasters()])
+    const masterIds = new Set(masters.map((m) => m.userId))
+    const out: Array<{ userId: string; email: string; fullName: string; accountId: string }> = []
+    for (const userId of userIds) {
+      if (masterIds.has(userId)) continue
+      const pat = await this.getPatInfo(userId)
+      if (!pat || pat.accountType !== 'demo') continue
+      const user = await UserService.findById(userId)
+      out.push({ userId, email: user?.email ?? '', fullName: user?.fullName ?? '', accountId: pat.accountId })
+    }
+    return out
+  }
+
+  /** Apaga o PAT só se for mesmo demo e não for mestre. */
+  static async removeDemoAccount(userId: string): Promise<void> {
+    const pat = await this.getPatInfo(userId)
+    if (!pat || pat.accountType !== 'demo' || (await this.findMasterByUser(userId))) {
+      throw new ConflictError('Este utilizador não tem uma conta demo removível.')
+    }
+    await this.deletePat(userId)
+  }
+
   /** Admin promove um utilizador a mestre. O backend valida tudo aqui. */
   static async createMaster(input: {
     userId: string
@@ -645,7 +675,8 @@ export class CopyService {
   }
 
   static async follow(userId: string, masterId: string, stake: number | null): Promise<FollowInfo> {
-    await this.requirePat(userId)
+    const pat = await this.requirePat(userId)
+    if (pat.accountType !== 'real') throw new ConflictError('O Copy Trade só funciona com conta real.')
     const master = await this.getMaster(masterId)
     if (!master || !master.active || master.status !== 'ok') throw new NotFoundError('Trader mestre indisponível')
     if (master.userId === userId) throw new ConflictError('Não podes seguir-te a ti próprio')
@@ -683,6 +714,7 @@ export class CopyService {
       }
       try {
         const pat = await this.requirePat(userId)
+        if (pat.accountType !== 'real') continue   // demo não é copiada (o admin remove)
         out.push({
           userId,
           masterId: master.id,

@@ -1361,7 +1361,7 @@ app.get('/', (_req, res) => {
 <html lang="pt">
 <head>
   <meta charset="utf-8">
-  <meta name="deriv-site-verification" content="852454070144d56e94ca6bbcdef0c7c58171e58d573588c914052ede2147ffed">
+  <meta name="deriv-site-verification" content="b56c368c9e77e4015a989ca957797110fd2ea411277423c0b8575c877bf190af">
   <title>Nexora API</title>
 </head>
 <body>

@@ -306,5 +306,24 @@ export function createDerivWsAdapter(
     };
   }
 
-  return { buyContract, autoStart, autoAttach, autoControl, watchContract };
+  function subscribeTicks(symbol: string, onDigit: (d: number) => void, onLost: () => void): () => void {
+    const ws = getDerivWs();
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      const t = setTimeout(onLost, 0);
+      return () => clearTimeout(t);
+    }
+    // mesma key do gráfico (server.ts) → uma só subscrição na Deriv
+    const handle = getMessageRouter(ws).openStream(`ticks:${symbol}`, { ticks: symbol }, {
+      onMessage: (msg) => {
+        const tick = msg.tick as { quote?: number; pip_size?: number } | undefined;
+        if (tick?.quote === undefined || tick.pip_size === undefined) return;
+        onDigit(Number(Number(tick.quote).toFixed(tick.pip_size).slice(-1)));
+      },
+      onError: () => { handle.close(); onLost(); },
+      onDisconnect: onLost,
+    });
+    return () => handle.close();
+  }
+
+  return { subscribeTicks, buyContract, autoStart, autoAttach, autoControl, watchContract };
 }

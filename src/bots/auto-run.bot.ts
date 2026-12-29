@@ -31,6 +31,8 @@ import { formatMoney, roundToCurrency } from '@utils/currency.js';
 
 const DURATION_UNIT: Record<string, string> = { ticks: 't', t: 't', s: 's', m: 'm', h: 'h', d: 'd' };
 const MAX_LOGS = 500;
+// Teto de risco: nenhuma compra passa de N × stake inicial (4 = 1x, 2x, 4x).
+const MAX_STAKE_FACTOR = 4;
 
 function maxWaitMs(duration: number, unit: string): number {
   const margin = 60_000;
@@ -52,7 +54,7 @@ function initialStats(stake: number): BotStats {
 }
 
 export class AutoRunBot extends EventEmitter {
-  private state: BotState;
+  protected state: BotState;
   private runId: string | null = null;
   private detachStream: (() => void) | null = null;
   private seen = new Set<string>();
@@ -65,7 +67,7 @@ export class AutoRunBot extends EventEmitter {
     name: string,
     strategy: BotStrategyType,
     config: BotConfig,
-    private derivWs: DerivWsAdapter,
+    protected derivWs: DerivWsAdapter,
   ) {
     super();
     this.state = {
@@ -89,6 +91,14 @@ export class AutoRunBot extends EventEmitter {
     return formatMoney(n, this.state.config.currency);
   }
 
+  protected resetRun(): void {
+    this.state.stats = initialStats(this.state.config.initialStake);
+    this.state.status = 'running';
+    this.state.startedAt = new Date();
+    this.state.stoppedAt = undefined;
+    this.state.lastError = undefined;
+  }
+
   // ─── Validação e pedido auto_start ────────────────────────
 
   private buildRequest(): { template: Record<string, unknown>; params: Record<string, unknown> } {
@@ -108,9 +118,6 @@ export class AutoRunBot extends EventEmitter {
     if (needsBarrier && (p.barrier === undefined || p.barrier === '')) {
       throw new Error(`${c.contractType} exige barrier`);
     }
-    if (p.maxStake !== undefined && p.maxStake < c.initialStake) {
-      throw new Error('maxStake tem de ser >= stake inicial');
-    }
 
     const template: Record<string, unknown> = {
       amount: c.initialStake,
@@ -123,12 +130,18 @@ export class AutoRunBot extends EventEmitter {
       ...(p.barrier !== undefined && p.barrier !== '' ? { barrier: String(p.barrier) } : {}),
     };
 
+    // Vale sempre, mesmo que o catálogo ou o utilizador peçam mais (ou nada).
+    const maxStake = Math.max(
+      c.initialStake,
+      Math.min(p.maxStake ?? Infinity, c.initialStake * MAX_STAKE_FACTOR),
+    );
+
     // additionalProperties:false na Deriv → só enviar chaves documentadas
     const params: Record<string, unknown> = {
       initial_stake: r(c.initialStake),
       take_profit: r(c.maxProfit),
       stop_loss: r(c.maxLoss),
-      ...(p.maxStake !== undefined ? { max_stake: r(p.maxStake) } : {}),
+      max_stake: r(maxStake),
       ...(c.maxTrades && c.maxTrades > 0 ? { max_contracts: Math.floor(c.maxTrades) } : {}),
     };
 
@@ -293,7 +306,7 @@ export class AutoRunBot extends EventEmitter {
       });
   }
 
-  private recordTrade(contractId: string, out: ContractOutcome): void {
+  protected recordTrade(contractId: string, out: ContractOutcome): void {
     const s = this.state.stats;
     const result: TradeResult = {
       contractId, profit: out.profit, stake: out.buyPrice, won: out.won,
@@ -388,14 +401,14 @@ export class AutoRunBot extends EventEmitter {
 
   // ─── Helpers ──────────────────────────────────────────────
 
-  private log(level: LogLevel, message: string, data?: Record<string, unknown>): void {
+  protected log(level: LogLevel, message: string, data?: Record<string, unknown>): void {
     const entry: BotLogEntry = { timestamp: new Date(), level, message, data };
     if (this.state.logs.length >= MAX_LOGS) this.state.logs.shift();
     this.state.logs.push(entry);
     this.emit('bot:log', this.ev('bot:log', { entry }));
   }
 
-  private ev(type: BotEventType, payload: Record<string, unknown>): BotEvent {
+  protected ev(type: BotEventType, payload: Record<string, unknown>): BotEvent {
     return { type, botId: this.state.id, payload };
   }
 

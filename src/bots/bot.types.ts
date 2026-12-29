@@ -6,7 +6,7 @@
 // ============================================================
 
 export type BotStatus = 'idle' | 'running' | 'paused' | 'stopped' | 'error';
-export type BotStrategyType = 'martingale' | 'dalembert';
+export type BotStrategyType = 'martingale' | 'dalembert' | 'digit';
 
 // Contratos aceites pelas duas estratégias (auto_list_strategies)
 export const AUTO_CONTRACT_TYPES = [
@@ -38,6 +38,8 @@ export interface AutoStrategyParams {
   multiplier?: number;          // martingale: (1, 10], padrão 2
   maxStake?: number;            // teto do stake (>= initialStake). RECOMENDADO
   unit?: number;                // dalembert: obrigatório (> 0)
+  streak?: number;              // digit: dígitos seguidos para entrar (3)
+  window?: number;              // digit (DIFF): janela de análise (50)
 }
 
 // ─── Estatísticas ────────────────────────────────────────────
@@ -175,6 +177,8 @@ export interface ManualBuyParams {
 }
 
 export interface DerivWsAdapter {
+  /** Último dígito de cada tick. Devolve a função que cancela. */
+  subscribeTicks(symbol: string, onDigit: (d: number) => void, onLost: () => void): () => void;
   /** Compra única (Operar Manual): buy directo, 1 viagem de rede. */
   buyContract(params: ManualBuyParams): Promise<{
     contractId: string;

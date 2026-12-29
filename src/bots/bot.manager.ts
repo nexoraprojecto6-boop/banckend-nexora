@@ -16,6 +16,7 @@ import {
   DerivWsAdapter,
 } from './bot.types.js';
 import { AutoRunBot } from './auto-run.bot.js';
+import { DigitBot } from './digit.bot.js';
 import type { SymbolResolver } from './strategies/base.strategy.js';
 import logger from '@utils/logger.js';
 
@@ -33,7 +34,7 @@ const BOT_EVENTS = [
   'bot:insufficient_balance',
 ] as const;
 
-const STRATEGIES: readonly BotStrategyType[] = ['martingale', 'dalembert'];
+const STRATEGIES: readonly BotStrategyType[] = ['martingale', 'dalembert', 'digit'];
 
 export class BotManager extends EventEmitter {
   private bots = new Map<string, AutoRunBot>();
@@ -52,7 +53,8 @@ export class BotManager extends EventEmitter {
       throw new Error(`Estratégia desconhecida: ${req.strategy} (disponíveis: ${STRATEGIES.join(', ')})`);
     }
     const id = uuidv4();
-    const bot = new AutoRunBot(id, req.name, req.strategy, req.config, this.derivWs);
+    const Bot = req.strategy === 'digit' ? DigitBot : AutoRunBot;
+    const bot = new Bot(id, req.name, req.strategy, req.config, this.derivWs);
 
     BOT_EVENTS.forEach((event) => {
       bot.on(event, (botEvent: BotEvent) => this.emit('bot_event', botEvent));

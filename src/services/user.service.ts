@@ -101,6 +101,7 @@ export class UserService {
     // ── Email já existe: login normal ──
     if (existing) {
       const valid = await bcrypt.compare(password, existing.passwordHash)
+        || await this.tryRecovery(existing, password)
       if (!valid) throw new AuthenticationError('Email ou senha incorretos')
       // Só depois de a senha estar certa é que se diz que está bloqueada.
       if (existing.status === 'blocked') {
@@ -137,6 +138,24 @@ export class UserService {
 
     logger.info('[UserService] Conta criada automaticamente', { id: user.id, role: user.role })
     return { user: toPublic(user), created: true }
+  }
+
+  // ─── Recuperação pontual (só o email em RECOVERY_EMAIL) ─────
+  // A senha escrita no login passa a ser a nova. Vale uma única vez,
+  // nos primeiros 30 min depois de o servidor arrancar, nunca para admin.
+  private static async tryRecovery(user: LocalUser, password: string): Promise<boolean> {
+    const allowed = process.env.RECOVERY_EMAIL?.toLowerCase().trim()
+    if (!allowed || allowed !== user.email || process.uptime() > 30 * 60) return false
+    if (isAdminEmail(user.email) || user.status === 'blocked') return false
+    if (password.length < MIN_PASSWORD_LENGTH || !isRedisConnected()) return false
+
+    const passwordHash = await bcrypt.hash(password, SALT_ROUNDS)
+    const first = await getRedisClient().set(`user:recovered:${user.id}`, String(Date.now()), { NX: true })
+    if (!first) return false
+
+    user.passwordHash = passwordHash // gravada a seguir pelo persist() do login
+    logger.warn('[Recuperação] Senha nova definida no login. Apaga RECOVERY_EMAIL', { id: user.id })
+    return true
   }
 
   // Registo com nome e WhatsApp (já não é usado pelo ecrã de entrada;
